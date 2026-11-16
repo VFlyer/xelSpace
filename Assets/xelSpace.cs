@@ -1,9 +1,11 @@
-﻿using System.Collections;
+﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using rnd = UnityEngine.Random;
 using KModkit;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 public class xelSpace : MonoBehaviour {
     public KMSelectable spaceBar;
@@ -39,6 +41,13 @@ public class xelSpace : MonoBehaviour {
     static List<int>[] storedExpectedSpacePresses;
     List<int> usedQuoteExpectedSpacePresses;
 
+    // Twitch Plays stuff
+    private IDictionary<string, object> tpAPI;
+    private bool tpActive = false;
+    private bool coroutineRunning = false;
+    private Queue<int> pressTimes = new Queue<int>();
+    private bool ZenModeActive;
+    
     IEnumerator SpaceHandler;
 
     XelSpaceSettings spaceSettings = new XelSpaceSettings();
@@ -47,7 +56,10 @@ public class xelSpace : MonoBehaviour {
     {
         return quotes.Select(a => Enumerable.Range(0, a.Length).Where(b => a[b] == ' ').ToList()).ToArray();
     }
-
+    string QuickFormatTime(int secondsTimeStamp)
+    {
+        return string.Format("{0}:{1}", secondsTimeStamp / 60, (secondsTimeStamp % 60).ToString("00"));
+    }
 
     void Awake()
     {
@@ -68,7 +80,7 @@ public class xelSpace : MonoBehaviour {
         spaceBar.OnInteract += delegate { PressSpace(); return false; };
     }
 
-    void Start ()
+    void Start()
     {
         spaceIndex = rnd.Range(0, 15);
         background.material = spaceMats[spaceIndex];
@@ -76,13 +88,19 @@ public class xelSpace : MonoBehaviour {
         usedQuoteExpectedSpacePresses = storedExpectedSpacePresses[spaceIndex];
         Debug.LogFormat("[Space #{0}] The quote, without punctuation is \"{1}\".", moduleId, allQuotes[spaceIndex]);
         Debug.LogFormat("[Space #{0}] Press the space bar to begin. Then press the space bar when the Xth characters are spaces: {1}", moduleId, usedQuoteExpectedSpacePresses.Select(a => a + 1).Join(", "));
-	}
+        GameObject tpAPIGameObject = GameObject.Find("TwitchPlays_Info");
+        if (tpAPIGameObject != null)
+        {
+            tpAPI = tpAPIGameObject.GetComponent<IDictionary<string, object>>();
+        }
+        StartCoroutine(ProcessQueue());
+    }
 
-	void PressSpace ()
+    void PressSpace()
     {
         spaceBar.AddInteractionPunch();
         sound.PlayGameSoundAtTransform(KMSoundOverride.SoundEffect.ButtonPress, spaceBar.transform);
-		if (!solved)
+        if (!solved)
         {
             if (!inputting)
             {
@@ -92,17 +110,26 @@ public class xelSpace : MonoBehaviour {
                 SpaceHandler = HandleSpaceCoroutine();
                 StartCoroutine(SpaceHandler);
                 inputting = true;
+                Debug.LogFormat("[Space #{0}] Module activated at {1}.", moduleId, bomb.GetFormattedTime());
+                var secondsLeftFloored = Mathf.FloorToInt(bomb.GetTime());
+                if (!ZenModeActive && secondsLeftFloored < usedQuoteExpectedSpacePresses.Last())
+                {
+                    Debug.LogFormat("[Space #{0}] Well this is awkward. You don't have enough timer ticks left to go through the entire phrase.", moduleId);
+                    Debug.LogFormat("[Space #{0}] At best, you can get these time stamps: {1}", moduleId, usedQuoteExpectedSpacePresses.Where(a => a < secondsLeftFloored).Select(a => QuickFormatTime(secondsLeftFloored - a)).Join(", "));
+                }
+                else
+                    Debug.LogFormat("[Space #{0}] Expected time stamps for each space bar press: {1}", moduleId,
+                        usedQuoteExpectedSpacePresses.Select(a => QuickFormatTime(secondsLeftFloored + (ZenModeActive ? 1 : -1) * a)).Join(", "));
             }
             else
             {
                 pressedSpace = true;
             }
         }
-	}
+    }
 
     IEnumerator HandleSpaceCoroutine()
     {
-        
         //float storedActivationTime = (int)bomb.GetTime();
         while (currentChar < usedQuote.Length)
         {
@@ -118,10 +145,11 @@ public class xelSpace : MonoBehaviour {
             }
             if (usedQuoteExpectedSpacePresses.Contains(currentChar) ^ pressedSpace)
             {
+                pressTimes.Clear();
                 if (!pressedSpace)
-                    Debug.LogFormat("[Space #{0}] Character #{1} was a space, but the space bar was not pressed. Strike!", moduleId, currentChar + 1);
+                    Debug.LogFormat("[Space #{0}] Character #{1} was a space, but the space bar was not pressed when the timer rolled to {2}. Strike!", moduleId, currentChar + 1, bomb.GetFormattedTime());
                 else
-                    Debug.LogFormat("[Space #{0}] Character #{1} was not a space, but the space bar was pressed. Strike!", moduleId, currentChar + 1);
+                    Debug.LogFormat("[Space #{0}] Character #{1} was not a space, but the space bar was pressed when the timer rolled to {2}. Strike!", moduleId, currentChar + 1, bomb.GetFormattedTime());
                 module.HandleStrike();
                 StopCoroutine(SpaceHandler);
                 inputting = false;
@@ -129,9 +157,9 @@ public class xelSpace : MonoBehaviour {
                 StopAllCoroutines();
                 displayMesh.color = Color.red;
                 displayMesh.text = (currentChar + 1).ToString();
+                StartCoroutine(ProcessQueue()); // Restart queue coroutine
                 yield break;
             }
-            
 
             currentChar++;
             pressedSpace = false;
@@ -144,6 +172,122 @@ public class xelSpace : MonoBehaviour {
         Debug.LogFormat("[Space #{0}] Module solved.", moduleId);
     }
 
+    // Twitch Plays handling by BCMGF1137/19#5398
+
+    private string TwitchHelpMessage = "\"!{0} 100:05 6001 99:59 5994\" [Queue a series of presses at specific times (no limit to how many). The module will NOT stay selected when a press is happening. The queue will clear itself when the module strikes.]"
+        + "\n\"!{0} list\" // \"!{0} listqueue\" // \"!{0} list queue\" [List out all queued times.]"
+        + "\n\"!{0} clear\" // \"!{0} clearqueue\" // \"!{0} clear queue\" [Clear the queue of times. DO NOT USE THIS unless you know what you are doing.]";
+
+    public IEnumerator ProcessTwitchCommand(string command)
+    {
+        tpActive = true; // TP is *certainly* active
+
+        // Is this a valid command to clear the queue?
+        if ("clear,clearqueue,clear queue".Split(',').Contains(command.ToLowerInvariant()))
+        {
+            yield return null;
+            pressTimes.Clear();
+            yield return "sendtochat The queue has been cleared!";
+            yield break;
+        }
+        if ("list,listqueue,list queue".Split(',').Contains(command.ToLowerInvariant()))
+        {
+            yield return null;
+            if (pressTimes.Count() > 0) yield return "sendtochat " + pressTimes.Select(x => intToTime(x)).Join(", ");
+            else yield return "sendtochat The queue is currently empty!";
+            yield break;
+        }
+
+        string[] parameters = command.Split(' '); // Split the command by spaces
+        int[] inputTypes = new int[parameters.Length]; // What types of inputs do we have? 0=invalid, 1=number, 2=formattedtime
+
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            Match match = Regex.Match(parameters[i], "^\\d+:\\d\\d$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                inputTypes[i] = 2; // Formatted Time (#:##, ##:##, ###:##, etc.)
+            }
+            else
+            {
+                match = Regex.Match(parameters[i], "^\\d+$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    inputTypes[i] = 1; // Number (#, ##, ###, ####, etc.)
+                }
+                else
+                {
+                    inputTypes[i] = 0; // Invalid Input, break the loop
+                    break;
+                }
+            }
+        }
+
+        if (inputTypes.Any(x => x == 0)) // Prevent the command from being sent if invalid
+        {
+            yield return "sendtochaterror That command doesn't exist! The first invalid (time) parameter was \""
+                + parameters[Array.IndexOf(inputTypes, 0)] + "\".";
+        }
+        else // Valid command, interpret all times
+        {
+            yield return null;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (inputTypes[i] == 1) // Input is a number
+                {
+                    pressTimes.Enqueue(int.Parse(parameters[i]));
+                }
+                else // Input is formatted time
+                {
+                    int[] nums = parameters[i].Split(':').Select(x => int.Parse(x)).ToArray();
+                    int convertedTime = nums[0] * 60 + nums[1];
+                    pressTimes.Enqueue(convertedTime);
+                }
+            }
+
+            yield return "solve";
+            yield return "strike";
+            yield return "sendtochat The first space bar press will be at " + intToTime(pressTimes.Peek()) + "!\n"
+                + parameters.Length + " press(es) have been queued!";
+        }
+    }
+
+    private string intToTime(int x) // Converts an integer x into the format ##:##.
+    {
+        string result = "" + (x / 60) + ":"; // Number of minutes (seconds divided by 60)
+        result += ("" + (x % 60)).PadLeft(2, '0'); // Number of seconds (seconds modulo 60)
+        return result;
+    }
+
+    private IEnumerator ProcessQueue()
+    {
+        while (!solved)
+        {
+            if (tpActive)
+            {
+                if (pressTimes.Count() != 0)
+                {
+                    if (Mathf.Floor(bomb.GetTime()) == pressTimes.Peek())
+                    {
+                        spaceBar.OnInteract();
+                        pressTimes.Dequeue();
+                        if (pressTimes.Count() == 0)
+                        {
+                            if (tpAPI != null) tpAPI["ircConnectionSendMessage"] = "The space bar has been pressed. There is no next press!";
+                            Debug.LogFormat("[Space #{0}] Twitch Plays: Pressed the space bar at {1}. There is no next press!", moduleId, bomb.GetFormattedTime());
+                        }
+                        else
+                        {
+                            if (tpAPI != null) tpAPI["ircConnectionSendMessage"] = "The space bar has been pressed. The next press is at " + intToTime(pressTimes.Peek()) + "!";
+                            Debug.LogFormat("[Space #{0}] Twitch Plays: Pressed the space bar at {1}. The next press is at " + intToTime(pressTimes.Peek()) + "!", moduleId, bomb.GetFormattedTime());
+                        }
+                    }
+                }
+            }
+            yield return null;
+        }
+    }
+    // Autosolver Handler by VFlyer
     void TwitchHandleForcedSolve()
     {
         StartCoroutine(SpaceAutosolveCoroutine());
