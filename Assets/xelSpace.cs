@@ -235,11 +235,29 @@ public class xelSpace : MonoBehaviour {
             {
                 if (inputTypes[i] == 1) // Input is a number
                 {
-                    pressTimes.Enqueue(int.Parse(parameters[i]));
+                    int aNum;
+                    if (!int.TryParse(parameters[i], out aNum))
+                    {
+                        yield return string.Format("sendtochaterror The given time stamp \"{0}\" contains a value that cannot be converted!", parameters[i]);
+                        yield break;
+                    }
+                    pressTimes.Enqueue(aNum);
                 }
-                else // Input is formatted time
+                else // Input is in formatted time (MM:SS)
                 {
-                    int[] nums = parameters[i].Split(':').Select(x => int.Parse(x)).ToArray();
+                    int[] nums = new int[2];
+                    var possibleVals = parameters[i].Split(':');
+                    for (var x = 0; x < 2; x++)
+                    {
+                        int allowedVal;
+                        if (!int.TryParse(possibleVals[x], out allowedVal))
+                            {
+                                yield return string.Format("sendtochaterror The given time stamp \"{0}\" contains a value that cannot be converted!", parameters[i]);
+                                yield break;
+                            }
+                        nums[x] = allowedVal;
+                    }
+
                     int convertedTime = nums[0] * 60 + nums[1];
                     pressTimes.Enqueue(convertedTime);
                 }
